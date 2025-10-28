@@ -1,27 +1,18 @@
-Perfeito 🎯 — aqui vai **tudo completo e revisado**, do zero, com **enums nativos no Supabase**, **sessão exclusiva com TTL e takeover seguro**, e **arquitetura Flutter limpa e offline-first**.
-
----
-
-# 🧱 SUPABASE — SCHEMA COMPLETO
-
 ```sql
 -- ===========================================================
--- 🎤 APP DE BATALHAS DE RIMA - SUPABASE DATABASE STRUCTURE
+-- 🎤 APP DE BATALHAS DE RIMA - SCHEMA FINAL (SUPABASE PRONTO)
+-- ✅ Sem schema "app"
+-- ✅ Sem índice com now()
 -- ===========================================================
 
 create extension if not exists "uuid-ossp";
-create extension if not exists "pgcrypto";
 
--- ===========================================================
--- ENUMS
--- ===========================================================
+-- Enums
 create type battle_type as enum ('1x1', '2x2', '3x3');
 create type battle_mode as enum ('sangue', 'conhecimento');
 create type battle_status as enum ('draft', 'scheduled', 'running', 'finished');
 
--- ===========================================================
--- USERS / PROFILES
--- ===========================================================
+-- Profiles
 create table profiles (
   id uuid primary key default uuid_generate_v4(),
   username text unique not null,
@@ -30,21 +21,18 @@ create table profiles (
   created_at timestamptz default now()
 );
 
--- ===========================================================
--- HOUSES (casas de batalha)
--- ===========================================================
+-- Houses
 create table houses (
   id uuid primary key default uuid_generate_v4(),
   name text not null,
   description text,
   location text,
+  is_public boolean default true,
   created_by uuid references profiles(id) on delete cascade,
   created_at timestamptz default now()
 );
 
--- ===========================================================
--- HOUSES ADMINS
--- ===========================================================
+-- House admins
 create table house_admins (
   id uuid primary key default uuid_generate_v4(),
   house_id uuid references houses(id) on delete cascade,
@@ -53,9 +41,7 @@ create table house_admins (
   unique (house_id, profile_id)
 );
 
--- ===========================================================
--- BEATS
--- ===========================================================
+-- Beats
 create table beats (
   id uuid primary key default uuid_generate_v4(),
   title text not null,
@@ -69,9 +55,7 @@ create table beats (
   created_at timestamptz default now()
 );
 
--- ===========================================================
--- PLAYLISTS
--- ===========================================================
+-- Playlists
 create table playlists (
   id uuid primary key default uuid_generate_v4(),
   name text not null,
@@ -86,25 +70,23 @@ create table playlist_beats (
   primary key (playlist_id, beat_id)
 );
 
--- ===========================================================
--- BATTLES
--- ===========================================================
+-- Battles
 create table battles (
   id uuid primary key default uuid_generate_v4(),
   title text not null,
   description text,
   type battle_type not null,
   mode battle_mode not null,
+  status battle_status default 'draft' not null,
+  is_public boolean default true,
   house_id uuid references houses(id) on delete set null,
   created_by uuid references profiles(id) on delete cascade,
+  version int default 0 not null,
   created_at timestamptz default now(),
-  status battle_status default 'draft' not null,
-  active_session jsonb
+  updated_at timestamptz default now()
 );
 
--- ===========================================================
--- INSCRIÇÕES
--- ===========================================================
+-- Battle signups
 create table battle_signups (
   id uuid primary key default uuid_generate_v4(),
   battle_id uuid references battles(id) on delete cascade,
@@ -114,9 +96,7 @@ create table battle_signups (
   unique (battle_id, profile_id)
 );
 
--- ===========================================================
--- ROUNDS
--- ===========================================================
+-- Battle rounds
 create table battle_rounds (
   id uuid primary key default uuid_generate_v4(),
   battle_id uuid references battles(id) on delete cascade,
@@ -128,10 +108,23 @@ create table battle_rounds (
   unique (battle_id, round_number)
 );
 
--- ===========================================================
--- FUNÇÃO DE PERMISSÃO
--- ===========================================================
-create or replace function app.is_battle_admin(p_battle_id uuid, p_user_id uuid)
+-- Battle sessions (tabela dedicada)
+create table battle_sessions (
+  battle_id uuid primary key references battles(id) on delete cascade,
+  profile_id uuid not null references profiles(id) on delete cascade,
+  device_id text not null,
+  acquired_at timestamptz not null default now(),
+  last_heartbeat timestamptz not null default now(),
+  ttl_seconds int not null default 90,
+  is_offline boolean not null default false,
+  created_at timestamptz default now()
+);
+
+-- Índice válido para limpeza
+create index idx_battle_sessions_heartbeat on battle_sessions (last_heartbeat);
+
+-- Função de permissão (sem schema "app")
+create or replace function is_battle_admin(p_battle_id uuid, p_user_id uuid)
 returns boolean language sql stable as $$
   select case
     when exists (select 1 from battles b where b.id = p_battle_id and b.created_by = p_user_id) then true
@@ -145,11 +138,8 @@ returns boolean language sql stable as $$
   end;
 $$;
 
--- ===========================================================
--- RPCS DE SESSÃO EXCLUSIVA COM TTL
--- ===========================================================
-
-create or replace function app.acquire_battle_session(
+-- RPCs SEM "app."
+create or replace function acquire_battle_session(
   p_battle_id uuid,
   p_device_id text,
   p_ttl_seconds int default 90
@@ -157,78 +147,80 @@ create or replace function app.acquire_battle_session(
 returns jsonb language plpgsql security definer as $$
 declare
   v_user_id uuid := auth.uid();
-  v_row record;
   v_now timestamptz := now();
-  v_expired boolean := false;
+  v_existing record;
   v_new jsonb;
-  v_active jsonb;
 begin
   if v_user_id is null then
     raise exception 'unauthenticated';
   end if;
 
-  select * into v_row from battles where id = p_battle_id for update;
-  if not found then
-    raise exception 'battle_not_found';
-  end if;
+  select * into v_existing from battle_sessions 
+  where battle_id = p_battle_id;
 
-  v_active := v_row.active_session;
-
-  if v_active is not null then
-    if (v_active->>'last_heartbeat')::timestamptz < v_now - ((v_active->>'ttl_seconds')::int * interval '1 second') then
-      v_expired := true;
+  if v_existing is not null then
+    if v_existing.last_heartbeat < v_now - (v_existing.ttl_seconds * interval '1 second') then
+      delete from battle_sessions where battle_id = p_battle_id;
+    else
+      if v_existing.profile_id = v_user_id then
+        update battle_sessions set last_heartbeat = v_now where battle_id = p_battle_id;
+        return jsonb_build_object(
+          'battle_id', p_battle_id,
+          'profile_id', v_user_id,
+          'device_id', v_existing.device_id,
+          'acquired_at', v_existing.acquired_at,
+          'last_heartbeat', v_now,
+          'ttl_seconds', v_existing.ttl_seconds,
+          'is_offline', false
+        );
+      else
+        raise exception 'session_in_use';
+      end if;
     end if;
   end if;
 
-  if v_active is null or v_expired then
-    v_new := jsonb_build_object(
-      'profile_id', v_user_id,
-      'device_id', p_device_id,
-      'acquired_at', v_now,
-      'last_heartbeat', v_now,
-      'ttl_seconds', p_ttl_seconds,
-      'is_offline', false
-    );
-    update battles set active_session = v_new where id = p_battle_id;
-    return v_new;
-  end if;
+  insert into battle_sessions (
+    battle_id, profile_id, device_id, acquired_at, last_heartbeat, ttl_seconds, is_offline
+  ) values (
+    p_battle_id, v_user_id, p_device_id, v_now, v_now, p_ttl_seconds, false
+  );
 
-  if (v_active->>'profile_id')::uuid = v_user_id then
-    v_new := jsonb_set(v_active, '{last_heartbeat}', to_jsonb(v_now::text));
-    update battles set active_session = v_new where id = p_battle_id;
-    return v_new;
-  end if;
-
-  raise exception 'session_in_use';
+  return jsonb_build_object(
+    'battle_id', p_battle_id,
+    'profile_id', v_user_id,
+    'device_id', p_device_id,
+    'acquired_at', v_now,
+    'last_heartbeat', v_now,
+    'ttl_seconds', p_ttl_seconds,
+    'is_offline', false
+  );
 end;
 $$;
 
-create or replace function app.send_heartbeat(p_battle_id uuid)
-returns void language plpgsql security definer as $$
-declare
-  v_user_id uuid := auth.uid();
-  v_now timestamptz := now();
-begin
-  update battles
-  set active_session = jsonb_set(active_session, '{last_heartbeat}', to_jsonb(v_now::text))
-  where id = p_battle_id
-  and (active_session->>'profile_id')::uuid = v_user_id;
-end;
-$$;
-
-create or replace function app.release_battle_session(p_battle_id uuid)
+create or replace function send_heartbeat(p_battle_id uuid)
 returns void language plpgsql security definer as $$
 declare
   v_user_id uuid := auth.uid();
 begin
-  update battles
-  set active_session = null
-  where id = p_battle_id
-  and (active_session->>'profile_id')::uuid = v_user_id;
+  update battle_sessions
+  set last_heartbeat = now()
+  where battle_id = p_battle_id
+  and profile_id = v_user_id;
 end;
 $$;
 
-create or replace function app.override_battle_session(
+create or replace function release_battle_session(p_battle_id uuid)
+returns void language plpgsql security definer as $$
+declare
+  v_user_id uuid := auth.uid();
+begin
+  delete from battle_sessions
+  where battle_id = p_battle_id
+  and profile_id = v_user_id;
+end;
+$$;
+
+create or replace function override_battle_session(
   p_battle_id uuid,
   p_device_id text
 )
@@ -236,13 +228,21 @@ returns jsonb language plpgsql security definer as $$
 declare
   v_user_id uuid := auth.uid();
   v_now timestamptz := now();
-  v_new jsonb;
 begin
-  if not app.is_battle_admin(p_battle_id, v_user_id) then
+  if not is_battle_admin(p_battle_id, v_user_id) then
     raise exception 'permission_denied';
   end if;
 
-  v_new := jsonb_build_object(
+  delete from battle_sessions where battle_id = p_battle_id;
+
+  insert into battle_sessions (
+    battle_id, profile_id, device_id, acquired_at, last_heartbeat, ttl_seconds, is_offline
+  ) values (
+    p_battle_id, v_user_id, p_device_id, v_now, v_now, 90, false
+  );
+
+  return jsonb_build_object(
+    'battle_id', p_battle_id,
     'profile_id', v_user_id,
     'device_id', p_device_id,
     'acquired_at', v_now,
@@ -250,187 +250,42 @@ begin
     'ttl_seconds', 90,
     'is_offline', false
   );
-  update battles set active_session = v_new where id = p_battle_id;
-  return v_new;
 end;
 $$;
 
-create or replace function app.cleanup_expired_sessions()
+create or replace function cleanup_expired_sessions()
 returns int language plpgsql security definer as $$
 declare
   v_count int;
 begin
-  update battles
-  set active_session = null
-  where active_session is not null
-  and (active_session->>'last_heartbeat')::timestamptz < now() - ((active_session->>'ttl_seconds')::int * interval '1 second');
+  delete from battle_sessions
+  where last_heartbeat < now() - (ttl_seconds * interval '1 second');
   get diagnostics v_count = row_count;
-  return coalesce(v_count,0);
+  return coalesce(v_count, 0);
 end;
 $$;
 
--- ===========================================================
--- RLS POLICIES
--- ===========================================================
+-- RLS
 alter table profiles enable row level security;
 alter table houses enable row level security;
 alter table beats enable row level security;
 alter table battles enable row level security;
+alter table battle_sessions enable row level security;
 
-create policy "read all" on profiles for select using (true);
-create policy "read all" on houses for select using (true);
-create policy "read all" on beats for select using (true);
-create policy "read all" on battles for select using (true);
-create policy "insert own battle" on battles for insert with check (auth.uid() = created_by);
+create policy "profiles read all" on profiles for select using (true);
+create policy "houses read public or owned" on houses for select using (is_public or created_by = auth.uid());
+create policy "beats read public" on beats for select using (is_public);
+create policy "battles read public or allowed" on battles for select using (
+  is_public
+  or created_by = auth.uid()
+  or house_id in (
+    select id from houses where created_by = auth.uid()
+    union
+    select house_id from house_admins where profile_id = auth.uid()
+  )
+);
+create policy "battles insert own" on battles for insert with check (auth.uid() = created_by);
+create policy "battle_sessions full access" on battle_sessions for all using (true);
+
 ```
 
----
-
-# 🧩 FLUTTER — CLEAN ARCHITECTURE + OFFLINE
-
-### 📂 Estrutura de diretórios
-
-```
-lib/
- ├── core/
- │    ├── error/
- │    ├── network/
- │    ├── storage/
- │    └── utils/
- ├── data/
- │    ├── datasources/
- │    │     ├── supabase/
- │    │     └── local/
- │    ├── models/
- │    ├── repositories_impl/
- ├── domain/
- │    ├── entities/
- │    ├── repositories/
- │    └── usecases/
- ├── presentation/
- │    ├── cubits/
- │    ├── pages/
- │    └── widgets/
- └── main.dart
-```
-
----
-
-### 🧠 Fluxo de Batalha (Online e Offline)
-
-1. Usuário cria ou baixa a batalha (`BattleEntity`) e os beats associados.
-2. App tenta adquirir a sessão (`acquire_battle_session`).
-3. Se offline, cria sessão local com flag `isOffline = true`.
-4. App executa rounds usando beats locais (cache).
-5. Ao reconectar, o app:
-
-   * Envia `release_battle_session`.
-   * Sincroniza resultados e registros locais.
-
----
-
-### 🧩 Exemplo de Entity (Domain)
-
-```dart
-class BattleSession {
-  final String profileId;
-  final String deviceId;
-  final DateTime acquiredAt;
-  final DateTime lastHeartbeat;
-  final int ttlSeconds;
-  final bool isOffline;
-
-  bool get isExpired =>
-      DateTime.now().difference(lastHeartbeat).inSeconds > ttlSeconds;
-
-  BattleSession({
-    required this.profileId,
-    required this.deviceId,
-    required this.acquiredAt,
-    required this.lastHeartbeat,
-    this.ttlSeconds = 90,
-    this.isOffline = false,
-  });
-
-  BattleSession copyWith({DateTime? heartbeat}) => BattleSession(
-        profileId: profileId,
-        deviceId: deviceId,
-        acquiredAt: acquiredAt,
-        lastHeartbeat: heartbeat ?? lastHeartbeat,
-        ttlSeconds: ttlSeconds,
-        isOffline: isOffline,
-      );
-}
-```
-
----
-
-### 💾 Offline-first (armazenamento local)
-
-Use **Isar** ou **Hive**:
-
-* Tabela local `LocalBattle` com rounds e beats.
-* Flag `pendingSync` para batalhas criadas offline.
-* Ao reconectar → sincroniza com Supabase (`upsert`).
-
----
-
-### ⚙️ Data Layer (Exemplo)
-
-```dart
-class SupabaseBattleDataSource {
-  final SupabaseClient client;
-
-  SupabaseBattleDataSource(this.client);
-
-  Future<BattleSession> acquireSession(String battleId, String deviceId) async {
-    final res = await client.rpc(
-      'app.acquire_battle_session',
-      params: {'p_battle_id': battleId, 'p_device_id': deviceId},
-    );
-    return BattleSession.fromJson(res);
-  }
-}
-```
-
----
-
-### 🧱 Domain Use Case
-
-```dart
-class AcquireSession {
-  final BattleRepository repository;
-  AcquireSession(this.repository);
-
-  Future<BattleSession> call(String battleId, String deviceId) async {
-    return repository.acquireSession(battleId, deviceId);
-  }
-}
-```
-
----
-
-### ⚡ Camada de Apresentação
-
-* `BattleCubit` gerencia o estado da batalha.
-* Estados:
-
-  * `BattleIdle`
-  * `BattleRunning`
-  * `BattleOffline`
-  * `BattleSyncing`
-
----
-
-### 📶 Sincronização Offline
-
-* A cada reconexão:
-
-  * Se houver `pendingSync`, faz upload pro Supabase.
-  * Se TTL expirou, libera sessão local e tenta readquirir.
-  * Mantém cache dos beats em `Isar` com `filePath`.
-
----
-
-Posso te gerar o **diagrama visual completo** dessa arquitetura (com camadas Flutter ↔ Supabase ↔ Offline Cache)?
-Quer que eu crie essa imagem?
